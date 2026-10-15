@@ -358,3 +358,71 @@ test('requires complete comment pages and carries later Linear linkbacks into th
   assert.match(pr.body, /Related to TASK-123/);
   assert.match(pr.title, /TASK-123/);
 });
+
+
+test('edited commands correct invalid syntax and targets without duplicating successful PRs', (t) => {
+  const f = fixture(t);
+  f.request('release/typo');
+  let state = f.read();
+  state.comments[0].body = 'cherry picking release/88.0';
+  f.write(state); f.success();
+  assert.equal(f.read().pulls.length, 0);
+  state = f.read();
+  state.comments[0].body = 'cherry pick to release/typo';
+  state.comments[0].updated_at = '2026-10-01T14:00:00Z';
+  f.write(state); f.success();
+  assert.match(f.read().comments.at(-1).body, /doesn't exist/);
+  state = f.read();
+  state.comments[0].body = 'cherry pick to release/88.0';
+  state.comments[0].updated_at = '2026-10-01T14:01:00Z';
+  f.write(state); f.success();
+  assert.deepEqual(f.read().pulls.map((p) => p.base.ref), ['release/88.0']);
+  state = f.read();
+  state.comments[0].body += ' release/87.0';
+  state.comments[0].updated_at = '2026-10-01T14:02:00Z';
+  f.write(state); f.success();
+  assert.deepEqual(f.read().pulls.map((p) => p.base.ref), ['release/88.0', 'release/87.0']);
+});
+
+test('editing an older request retries a failed target once, even with newer duplicate comments', (t) => {
+  const f = fixture(t);
+  f.request('release/new'); f.request('release/new', 2);
+  f.success();
+  f.git('push', 'origin', `${f.base}:refs/heads/release/new`);
+  f.success();
+  assert.equal(f.read().pulls.length, 0);
+  const state = f.read();
+  state.comments[0].body += '\nRetry now that the branch exists';
+  state.comments[0].updated_at = '2026-10-01T14:00:00Z';
+  f.write({ ...state, failCreateOnce: true });
+  assert.equal(f.run().status, 1);
+  f.success();
+  assert.equal(f.read().pulls.length, 0, 'Unchanged edits must not retry on unrelated runs');
+  const retry = f.read();
+  retry.comments[0].body += '\nRetry PR creation';
+  retry.comments[0].updated_at = '2026-10-01T14:01:00Z';
+  f.write(retry); f.success();
+  assert.equal(f.read().pulls.length, 1);
+  f.success();
+  assert.equal(f.read().pulls.length, 1);
+});
+
+test('an edit after closing a PR creates a new branch and never duplicates a merged PR', (t) => {
+  const f = fixture(t);
+  f.request('release/88.0'); f.success();
+  let state = f.read();
+  Object.assign(state.pulls[0], { state: 'closed', closed_at: '2026-10-01T14:00:00Z' });
+  f.write(state); f.success();
+  assert.equal(f.read().pulls.length, 1);
+  state = f.read();
+  state.comments[0].body += '\nTry again';
+  state.comments[0].updated_at = '2026-10-01T14:01:00Z';
+  f.write(state); f.success();
+  assert.equal(f.read().pulls.length, 2);
+  assert.notEqual(f.read().pulls[0].head.ref, f.read().pulls[1].head.ref);
+  state = f.read();
+  Object.assign(state.pulls[1], { state: 'closed', merged_at: '2026-10-01T14:02:00Z' });
+  state.comments[0].updated_at = '2026-10-01T14:03:00Z';
+  f.write(state); f.success();
+  assert.equal(f.read().pulls.length, 2);
+});

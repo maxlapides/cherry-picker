@@ -4,6 +4,7 @@ on:
   issue_comment:
     types:
       - created
+      - edited
   pull_request:
     types:
       - closed
@@ -11,7 +12,7 @@ on:
 jobs:
   cherry-pick:
     name: Cherry-Pick PR
-    if: ${{ (github.event.issue.pull_request && startsWith(github.event.comment.body, 'cherry-pick to')) || github.event.pull_request.merged }}
+    if: ${{ (github.event.issue.pull_request && (startsWith(github.event.comment.body, 'cherry-pick to') || startsWith(github.event.comment.body, 'cherry pick to'))) || github.event.pull_request.merged }}
     # Scope concurrency to eligible jobs, so bot replies and unrelated comments
     # cannot replace pending work. Every run reconciles all current requests.
     concurrency:
@@ -37,7 +38,7 @@ jobs:
 
       - name: Run Cherry-Pick Action
         # Pin to a reviewed release SHA in production.
-        uses: maxlapides/cherry-picker@v1.6.2
+        uses: maxlapides/cherry-picker@v1.6.3
         with:
           token: ${{ steps.get_token.outputs.token }}
           gh_token: ${{ secrets.GH_TOKEN }}

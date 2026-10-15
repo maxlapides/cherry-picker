@@ -112,7 +112,7 @@ async function main() {
     let automated = previous?.phase === phase && previous.automated === true;
     const mention = [...new Set([request.user.login, source.user.login])].map((login) => `@${login}`).join(' ');
     function report(status, message) {
-      const state = { target, request: request.id, phase, status, preparation, automated, pr: pullNumber };
+      const state = { target, request: request.id, revision: request.requestedAt, phase, status, preparation, automated, pr: pullNumber };
       const body = `${mention} ${message}\n\n<!-- cherry-picker-status ${JSON.stringify(state)} -->`;
       if (statusComment?.body === body) return;
       statusComment = statusComment
@@ -122,7 +122,7 @@ async function main() {
     try {
       if (!source.merged_at) {
         if (source.state !== 'closed' && !targetExists(target)) {
-          report('missing', `The branch \`${target}\` doesn't exist. Please check the branch name and post a new cherry-pick comment.`);
+          report('missing', `The branch \`${target}\` doesn't exist. Please check the branch name and edit your request or post a new cherry-pick comment.`);
           continue;
         }
         report('waiting', source.state === 'closed'
@@ -141,18 +141,21 @@ async function main() {
       }
       const closed = pulls.sort((a, b) => Date.parse(b.closed_at) - Date.parse(a.closed_at))[0];
       if (closed) pullNumber = closed.number;
-      if (closed && Date.parse(request.created_at) <= Date.parse(closed.closed_at)) {
-        report('closed', `The cherry-pick to \`${target}\` was closed without merging: ${closed.html_url}. To try again, post a new cherry-pick comment.`);
+      if (closed && Date.parse(request.requestedAt) <= Date.parse(closed.closed_at)) {
+        report('closed', `The cherry-pick to \`${target}\` was closed without merging: ${closed.html_url}. To try again, edit your request or post a new cherry-pick comment.`);
         continue;
       }
       // A different target's request must not repeatedly retry old failures.
       if (previous?.request === request.id && previous.phase === phase &&
+          (previous.revision || request.created_at) === request.requestedAt &&
           ['failed', 'empty', 'missing'].includes(previous.status) && Number(env.GITHUB_RUN_ATTEMPT || 1) === 1) continue;
       if (!targetExists(target)) {
-        report('missing', `The branch \`${target}\` doesn't exist. Please check the branch name and post a new cherry-pick comment.`);
+        report('missing', `The branch \`${target}\` doesn't exist. Please check the branch name and edit your request or post a new cherry-pick comment.`);
         continue;
       }
-      const head = `${prefix}${request.id}`;
+      // A closed PR's head must not be reused for a new attempt, including edits
+      // to the original comment. Keep this stable across interrupted retries.
+      const head = `${prefix}${request.id}${closed ? `-retry-${closed.number}` : ''}`;
       const title = buildTitle(source.title, target, getIdentifiers(source.body, comments),
         (name) => result(['show-ref', '--verify', '--quiet', `refs/remotes/origin/${name}`]).status === 0);
       const body = buildBody(source.html_url, source.body, comments);
@@ -174,7 +177,7 @@ async function main() {
       failed = true;
       console.error(`Cherry-pick to ${target} failed: ${error.message}`);
       try {
-        report('failed', `The cherry-pick to \`${target}\` could not finish. Check the workflow logs, then rerun the workflow or post a new cherry-pick comment.`);
+        report('failed', `The cherry-pick to \`${target}\` could not finish. Check the workflow logs, then rerun the workflow, edit your request, or post a new cherry-pick comment.`);
       } catch (reportError) { console.error(`Could not report failure: ${reportError.message}`); }
     }
   }
