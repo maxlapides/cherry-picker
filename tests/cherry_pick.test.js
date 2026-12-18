@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
+const { branchPrefix } = require('../scripts/requests');
 
 const script = path.resolve(__dirname, '../scripts/cherry_pick.js');
 function fixture(t) {
@@ -110,6 +111,10 @@ test('missing, conflicting, and empty targets do not prevent clean targets', (t)
   assert.equal(f.read().pulls.find((p) => p.base.ref === 'release/88.0').draft, false);
   const statuses = f.read().comments.filter((c) => c.user.type === 'Bot').map((c) => c.body).join('\n');
   assert.match(statuses, /doesn't exist/); assert.match(statuses, /nothing to cherry-pick/);
+  assert.match(statuses, /`release\/conflict` has merge conflicts in `file`/);
+  for (const comment of f.read().comments.filter((c) => c.user.type === 'Bot' && !c.body.includes('"target":"release/conflict"'))) {
+    assert.doesNotMatch(comment.body, /merge conflict|resolve/i, 'Only the conflicting target may mention conflicts');
+  }
   f.git('push', 'origin', `${f.base}:refs/heads/release/missing`);
   f.success(); // An unrelated wakeup must not retry a previously reported failure.
   assert.equal(f.read().pulls.length, 2);
@@ -207,7 +212,105 @@ test('migration preserves legacy cherry-pick PRs with edited descriptions', (t) 
   f.write(state); f.success();
   assert.equal(f.read().pulls.length, 1);
   assert.match(f.read().comments.at(-1).body, /pull\/99/);
+  assert.doesNotMatch(f.read().comments.at(-1).body, /merge conflict|resolve/i, 'Draft status is not evidence of a conflict');
   assert.equal(f.git('--git-dir=remote.git', 'for-each-ref', '--format=%(refname)', 'refs/heads/cherry-pick'), '');
+});
+
+test('status comments report only conflicts committed to the cherry-pick PR', (t) => {
+  const f = fixture(t);
+  f.git('checkout', '--detach', f.base);
+  fs.writeFileSync(path.join(f.root, 'file'), 'different\n');
+  f.git('commit', '-am', 'Conflicting release');
+  f.git('push', 'origin', 'HEAD:refs/heads/release/conflict');
+  f.request('release/conflict release/88.0'); f.success();
+  const status = (target) => f.read().comments.find((c) => c.body.includes(`"target":"${target}"`)).body;
+  const conflict = f.read().pulls.find((p) => p.base.ref === 'release/conflict');
+  assert.match(f.git('--git-dir=remote.git', 'show', `${conflict.head.ref}:file`), /^<<<<<<< /m);
+  assert.match(status('release/conflict'), /has merge conflicts in `file`\. Please resolve them, then mark/);
+  assert.doesNotMatch(status('release/88.0'), /merge conflict|resolve/i);
+  // A later target change that would conflict is not a conflict committed to the PR.
+  f.git('checkout', '--detach', f.base);
+  fs.writeFileSync(path.join(f.root, 'file'), 'later release change\n');
+  f.git('commit', '-am', 'Later release change');
+  f.git('push', 'origin', 'HEAD:refs/heads/release/88.0');
+  // Count cherry-picks: only the new target may replay the source change.
+  const realGit = cp.execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const log = path.join(f.root, 'cherry-picks');
+  fs.writeFileSync(path.join(f.root, 'git'), `#!${process.execPath}
+const cp = require('node:child_process');
+const args = process.argv.slice(2);
+if (args.includes('cherry-pick')) require('node:fs').appendFileSync(${JSON.stringify(log)}, 'cherry-pick\\n');
+const result = cp.spawnSync(${JSON.stringify(realGit)}, args, {stdio:'inherit'});
+process.exit(result.status === null ? 1 : result.status);
+`, { mode: 0o755 });
+  f.request('release/87.0', 2); f.success();
+  assert.equal(fs.readFileSync(log, 'utf8'), 'cherry-pick\n', 'Existing PRs must not be rechecked');
+  assert.doesNotMatch(status('release/88.0'), /merge conflict|resolve/i);
+  assert.match(status('release/conflict'), /has merge conflicts in `file`/);
+});
+
+function conflictingRelease(f) {
+  f.git('checkout', '--detach', f.base);
+  fs.writeFileSync(path.join(f.root, 'file'), 'different\n');
+  f.git('commit', '-am', 'Conflicting release');
+  f.git('push', 'origin', 'HEAD:refs/heads/release/conflict');
+  return f.git('rev-parse', 'HEAD');
+}
+
+test('conflicts recorded for one PR are never reported for another matching PR', (t) => {
+  const f = fixture(t);
+  const release = conflictingRelease(f);
+  f.request('release/conflict'); f.success();
+  const state = f.read();
+  Object.assign(state.pulls[0], { state: 'closed', closed_at: '2026-10-01T14:00:00Z' });
+  f.git('checkout', '--detach', release);
+  fs.writeFileSync(path.join(f.root, 'file'), 'cherry-picked by hand\n');
+  f.git('commit', '-am', 'Manual cherry-pick');
+  const ref = `${branchPrefix('42', 'release/conflict')}manual`;
+  f.git('push', 'origin', `HEAD:refs/heads/${ref}`);
+  state.pulls.push({ number: 200, state: 'open', merged_at: null, draft: false,
+    html_url: 'https://github.com/test/repo/pull/200', user: { login: 'maintainer' },
+    head: { ref, repo: { full_name: 'test/repo' } }, base: { ref: 'release/conflict' } });
+  f.write(state);
+  f.success(); f.success();
+  assert.match(f.read().comments.at(-1).body, /pull\/200/);
+  assert.doesNotMatch(f.read().comments.at(-1).body, /merge conflict|resolve/i);
+});
+
+test('conflicts recorded by the previous version are still reported', (t) => {
+  const f = fixture(t);
+  conflictingRelease(f);
+  f.request('release/conflict'); f.success();
+  const state = f.read();
+  const status = state.comments.find((comment) => comment.body.includes('cherry-picker-status'));
+  status.body = status.body.replace(/<!-- cherry-picker-status (.*) -->/, (_, json) => {
+    const old = JSON.parse(json);
+    old.preparation = { head: old.preparation.head, clean: false };
+    return `<!-- cherry-picker-status ${JSON.stringify(old)} -->`;
+  });
+  f.write(state); f.success();
+  assert.match(f.read().comments.at(-1).body, /has merge conflicts\. Please resolve them, then mark/);
+});
+
+test('conflict lists stay bounded and render unusual file names', (t) => {
+  const f = fixture(t);
+  const names = ['a -->', 'back`tick', ...Array.from({ length: 10 }, (_, i) => `file-${String(i).padStart(2, '0')}`)];
+  const write = (content) => names.forEach((name) => fs.writeFileSync(path.join(f.root, name), content));
+  f.git('checkout', '--detach', f.base);
+  write('original\n'); f.git('add', '--all'); f.git('commit', '-m', 'Add files');
+  const start = f.git('rev-parse', 'HEAD');
+  write('release\n'); f.git('commit', '-am', 'Release change');
+  f.git('push', 'origin', 'HEAD:refs/heads/release/many');
+  f.git('checkout', '--detach', start);
+  write('source\n'); f.git('commit', '-am', 'Source change');
+  f.git('push', '--force', 'origin', 'HEAD:refs/heads/development');
+  f.write({ ...f.read(), source: { ...f.read().source, merge_commit_sha: f.git('rev-parse', 'HEAD') } });
+  f.request('release/many'); f.success();
+  const body = f.read().comments.at(-1).body;
+  assert.match(body, /has merge conflicts in `a -->`, ``back`tick``, `file-00`, .*, `file-07`, and 2 more files\. /);
+  assert.equal(body.split('<!-- cherry-picker-status')[1].match(/-->/g).length, 1, 'File names must not end the metadata comment early');
+  f.success();
+  assert.equal(f.read().comments.at(-1).body, body, 'Metadata must round-trip unchanged');
 });
 
 test('merge rechecks a branch that was missing before merge', (t) => {

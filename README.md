@@ -34,7 +34,7 @@ You can request cherry-picks before or after the source PR merges. Requests made
 
 - Each target gets its own cherry-pick PR. A failure on one target does not prevent the others from being processed.
 - Repeated branches, whether in the same comment or separate comments, reuse an existing open or merged cherry-pick PR. Existing manual edits are preserved.
-- Conflicts produce a draft PR for you to resolve. If the changes are already present, the bot reports that no PR is needed.
+- If the cherry-pick conflicts, the bot commits the conflicts to a draft PR, and its status comment names the conflicting files. It only mentions conflicts it committed; later changes to the target branch don't change the status. If the changes are already present, the bot reports that no PR is needed.
 - To cancel a request before processing starts, delete all comments requesting that target. This does not undo an existing cherry-pick PR.
 - If a target branch is missing or an attempt fails, correct the problem and edit your request, post a new cherry-pick comment, or rerun the workflow.
 - If a cherry-pick PR was closed without merging, edit your request or post a new request to try again.

@@ -66,10 +66,43 @@ function findPulls(target, prefix, viewer, knownNumber) {
     `${apiRoot}/pulls?state=all&base=${encodeURIComponent(target)}&per_page=100`]);
 }
 
-function pullMessage(pr, target) {
+// Summarizes the conflicts the bot's cherry-pick commits to the PR. Paths appear
+// in both the message and its metadata, so bound them to keep the comment valid.
+function conflictSummary(conflicts) {
+  if (!conflicts.length) return null;
+  const files = [];
+  let budget = 2000;
+  for (const file of conflicts) {
+    if (files.length === 10 || file.length > budget) break;
+    files.push(file);
+    budget -= file.length;
+  }
+  return { files, count: conflicts.length };
+}
+
+// Renders text as one Markdown code span, whatever characters it contains.
+function codeSpan(text) {
+  const safe = text.replace(/[\0-\x1f\x7f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`);
+  const fence = '`'.repeat(Math.max(0, ...(safe.match(/`+/g) || []).map((run) => run.length)) + 1);
+  const pad = /^[` ]|[` ]$/.test(safe) ? ' ' : '';
+  return `${fence}${pad}${safe}${pad}${fence}`;
+}
+
+// Recorded when the bot committed its cherry-pick, so later target branch
+// changes never affect it. Older statuses record only that conflicts exist.
+function committedConflicts(preparation) {
+  if (!preparation || preparation.clean) return null;
+  return preparation.conflicts || { files: [], count: 0 };
+}
+
+function pullMessage(pr, target, conflicts) {
   if (pr.merged_at) return `The cherry-pick to \`${target}\` was merged: ${pr.html_url}`;
-  if (pr.draft) return `The cherry-pick to \`${target}\` is a draft. Please resolve any conflicts and review it: ${pr.html_url}`;
-  return `The cherry-pick to \`${target}\` has a pull request: ${pr.html_url}`;
+  if (!conflicts) return `The cherry-pick to \`${target}\` has a pull request: ${pr.html_url}`;
+  const files = conflicts.files.map(codeSpan);
+  const more = conflicts.count - files.length;
+  if (more > 0) files.push(`${more}${files.length ? ' more' : ''} ${more === 1 ? 'file' : 'files'}`);
+  return `The cherry-pick to \`${target}\` has merge conflicts${files.length ? ` in ${new Intl.ListFormat('en').format(files)}` : ''}. ` +
+    `Please resolve them${pr.draft ? ', then mark the pull request ready for review' : ''}: ${pr.html_url}`;
 }
 
 async function main() {
@@ -90,7 +123,8 @@ async function main() {
     // Require the recorded commit and verify its contents independently in Git.
     // Existing PRs without that provenance (or with manual edits) need human review.
     if (!preparation?.clean || pr.head.sha !== preparation.head) return false;
-    if (verifyCommit(target, preparation.head, source.merge_commit_sha) !== 'clean') return false;
+    const verified = verifyCommit(target, preparation.head, source.merge_commit_sha);
+    if (!verified || verified.length) return false;
     api(`${apiRoot}/pulls/${pr.number}/reviews`, { event: 'APPROVE', commit_id: preparation.head }, 'POST', env.APPROVAL_TOKEN);
     exec('gh', ['pr', 'merge', '--repo', repository, '--auto', '--squash',
       '--match-head-commit', preparation.head, String(pr.number)]);
@@ -113,7 +147,8 @@ async function main() {
     const mention = [...new Set([request.user.login, source.user.login])].map((login) => `@${login}`).join(' ');
     function report(status, message) {
       const state = { target, request: request.id, revision: request.requestedAt, phase, status, preparation, automated, pr: pullNumber };
-      const body = `${mention} ${message}\n\n<!-- cherry-picker-status ${JSON.stringify(state)} -->`;
+      // Escape ">" so branch or file names cannot end the hidden comment early.
+      const body = `${mention} ${message}\n\n<!-- cherry-picker-status ${JSON.stringify(state).replaceAll('>', '\\u003e')} -->`;
       if (statusComment?.body === body) return;
       statusComment = statusComment
         ? api(`${apiRoot}/issues/comments/${statusComment.id}`, { body }, 'PATCH')
@@ -134,9 +169,16 @@ async function main() {
       const pulls = findPulls(target, prefix, viewer, pullNumber);
       const existing = pulls.find((pr) => pr.merged_at) || pulls.find((pr) => pr.state === 'open');
       if (existing) {
+        // A preparation describes one branch. Never carry it, or its recorded
+        // conflicts, to another PR. Older statuses do not record the branch.
+        if (preparation?.branch ? preparation.branch !== existing.head.ref : previous?.pr !== existing.number) {
+          preparation = undefined;
+          automated = false;
+        }
         pullNumber = existing.number;
         if (!automated) automated = autoMerge(existing, preparation, target);
-        report('created', pullMessage(existing, target));
+        // Report only what was recorded when the bot committed; no new conflict check.
+        report('created', pullMessage(existing, target, committedConflicts(preparation)));
         continue;
       }
       const closed = pulls.sort((a, b) => Date.parse(b.closed_at) - Date.parse(a.closed_at))[0];
@@ -159,20 +201,20 @@ async function main() {
       const title = buildTitle(source.title, target, getIdentifiers(source.body, comments),
         (name) => result(['show-ref', '--verify', '--quiet', `refs/remotes/origin/${name}`]).status === 0);
       const body = buildBody(source.html_url, source.body, comments);
-      const outcome = createBranch(target, head, source.merge_commit_sha, title, preparation, (prepared) => {
+      const conflicts = createBranch(target, head, source.merge_commit_sha, title, preparation, (prepared) => {
         preparation = prepared;
         pullNumber = undefined;
         automated = false;
         report('prepared', `Preparing the cherry-pick to \`${target}\`.`);
       });
-      if (outcome === 'empty') {
+      if (!conflicts) {
         report('empty', `The changes are already present on \`${target}\`; there is nothing to cherry-pick.`);
         continue;
       }
-      const pr = api(`${apiRoot}/pulls`, { head, base: target, title, body, draft: outcome === 'conflict' });
+      const pr = api(`${apiRoot}/pulls`, { head, base: target, title, body, draft: conflicts.length > 0 });
       pullNumber = pr.number;
       automated = autoMerge(pr, preparation, target);
-      report('created', pullMessage(pr, target));
+      report('created', pullMessage(pr, target, conflictSummary(conflicts)));
     } catch (error) {
       failed = true;
       console.error(`Cherry-pick to ${target} failed: ${error.message}`);
@@ -184,19 +226,21 @@ async function main() {
   if (failed) process.exitCode = 1;
 }
 
+// Returns the paths Git reports as conflicted, staged with their conflict markers.
 function replayCommit(sha, worktree) {
   const run = (...args) => exec('git', args, { cwd: worktree, env: gitEnv });
   const parents = run('rev-list', '--parents', '-n', '1', sha).split(' ');
   const picked = result(['-c', 'user.name=Cherry-pick Bot', '-c', 'user.email=noreply@github.com',
     'cherry-pick', '--no-commit', ...(parents.length > 2 ? ['-m', '1'] : []), sha], worktree);
-  const conflicts = run('diff', '--name-only', '--diff-filter=U');
-  if (picked.status !== 0 && !conflicts) throw new Error(picked.stderr || picked.stdout || 'Cherry-pick failed');
-  if (conflicts) run('add', '--all');
-  return Boolean(conflicts);
+  const conflicts = run('diff', '--name-only', '-z', '--diff-filter=U').split('\0').filter(Boolean);
+  if (picked.status !== 0 && !conflicts.length) throw new Error(picked.stderr || picked.stdout || 'Cherry-pick failed');
+  if (conflicts.length) run('add', '--all');
+  return conflicts;
 }
 
 // Status comments are editable by collaborators. Reproduce the change in Git
 // before trusting a recorded head for approval or interrupted-push recovery.
+// Returns the conflicted paths, or null when the head is not that cherry-pick.
 function verifyCommit(target, head, source) {
   const directory = fs.mkdtempSync(path.join(env.RUNNER_TEMP || os.tmpdir(), 'cherry-pick-verify-'));
   const worktree = path.join(directory, 'worktree');
@@ -215,13 +259,14 @@ function verifyCommit(target, head, source) {
     const comparison = result(['diff', '--cached', '--quiet', head], worktree);
     if (comparison.status === 1) return null;
     if (comparison.status !== 0) throw new Error(comparison.stderr || 'Cannot compare cherry-pick trees');
-    return conflicts ? 'conflict' : 'clean';
+    return conflicts;
   } finally {
     if (fs.existsSync(worktree)) git('worktree', 'remove', '--force', worktree);
     fs.rmSync(directory, { recursive: true, force: true });
   }
 }
 
+// Returns the conflicted paths, or null when there is nothing to cherry-pick.
 function createBranch(target, head, sha, title, preparation, recordPreparation) {
   const directory = fs.mkdtempSync(path.join(env.RUNNER_TEMP || os.tmpdir(), 'cherry-pick-'));
   const worktree = path.join(directory, 'worktree');
@@ -244,15 +289,15 @@ function createBranch(target, head, sha, title, preparation, recordPreparation) 
     run('fetch', 'origin', sha);
     const conflicts = replayCommit(sha, worktree);
     const diff = result(['diff', '--cached', '--quiet'], worktree);
-    if (diff.status === 0) return 'empty';
+    if (diff.status === 0) return null;
     if (diff.status !== 1) throw new Error(diff.stderr || 'Cannot inspect cherry-pick changes');
     run('-c', 'user.name=Cherry-pick Bot', '-c', 'user.email=noreply@github.com',
       '-c', 'commit.gpgSign=false', 'commit', '--author', run('log', '-1', '--format=%an <%ae>', sha),
       '-m', title, '-m',
-      `Cherry-picker-source: ${sha}\nCherry-picker-conflicts: ${Boolean(conflicts)}`);
-    recordPreparation({ head: run('rev-parse', 'HEAD'), clean: !conflicts });
+      `Cherry-picker-source: ${sha}\nCherry-picker-conflicts: ${conflicts.length > 0}`);
+    recordPreparation({ branch: head, head: run('rev-parse', 'HEAD'), clean: !conflicts.length, conflicts: conflictSummary(conflicts) });
     run('push', 'origin', `HEAD:refs/heads/${head}`);
-    return conflicts ? 'conflict' : 'clean';
+    return conflicts;
   } finally {
     if (fs.existsSync(worktree)) git('worktree', 'remove', '--force', worktree);
     fs.rmSync(directory, { recursive: true, force: true });
